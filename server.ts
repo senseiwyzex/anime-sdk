@@ -6,7 +6,7 @@ import {
   AllmangaProvider,
   MangadexProvider,
   GoyabuProvider,
-} from './src/index.js'; // <-- BURAYI 'src' YAPTIK!
+} from './src/index'; // <-- DIST YOK, DIREKT SRC!
 
 const http = new HttpClient({ timeoutMs: 30000 });
 const cacheStore = new Map<string, unknown>();
