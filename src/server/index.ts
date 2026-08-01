@@ -214,11 +214,7 @@ function proxyifyTracks(
   };
 }
 
-/**
- * Creates an HTTP request handler compatible with Node.js http.createServer
- * and Vercel Serverless Functions.
- */
-export function createRequestHandler(options: ServerOptions) {
+export function startServer(options: ServerOptions): http.Server {
   const {
     providers,
     metaProviders = [],
@@ -231,6 +227,7 @@ export function createRequestHandler(options: ServerOptions) {
     proxyAllowedHosts,
   } = options;
 
+  // Token → completed download, cleaned up after 10 minutes or on serve
   const pendingDownloads = new Map<
     string,
     {
@@ -241,7 +238,7 @@ export function createRequestHandler(options: ServerOptions) {
   >();
 
   function storePending(filePath: string, tmpDir: string, filename: string): string {
-    const token = nodeCrypto.randomUUID();
+    const token = crypto.randomUUID();
     pendingDownloads.set(token, { filePath, tmpDir, filename });
     setTimeout(
       () => {
@@ -249,10 +246,14 @@ export function createRequestHandler(options: ServerOptions) {
         if (info) {
           try {
             fs.unlinkSync(info.filePath);
-          } catch {}
+          } catch {
+            /* ignore */
+          }
           try {
             fs.rmdirSync(info.tmpDir);
-          } catch {}
+          } catch {
+            /* ignore */
+          }
           pendingDownloads.delete(token);
         }
       },
@@ -293,15 +294,31 @@ export function createRequestHandler(options: ServerOptions) {
     const cleanup = () => {
       try {
         fs.unlinkSync(info.filePath);
-      } catch {}
+      } catch {
+        /* ignore */
+      }
       try {
         fs.rmdirSync(info.tmpDir);
-      } catch {}
+      } catch {
+        /* ignore */
+      }
     };
     rs.on('end', cleanup);
     rs.on('error', cleanup);
     rs.pipe(res);
     return true;
+  }
+
+  function openSse(res: http.ServerResponse): (data: unknown) => void {
+    res.writeHead(200, {
+      ...CORS,
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    return (data) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
   }
 
   async function cached<T>(key: string, compute: () => Promise<T>): Promise<T> {
@@ -313,9 +330,12 @@ export function createRequestHandler(options: ServerOptions) {
     return value;
   }
 
-  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://localhost`);
     const q = url.searchParams;
+    // Derive the public base from the configured override or the Host header
+    // so URLs the SDK rewrites are reachable from the same host the caller
+    // is using.
     const hostHeader = req.headers.host ?? `localhost:${port}`;
     const scheme =
       (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ?? 'http';
@@ -334,6 +354,17 @@ export function createRequestHandler(options: ServerOptions) {
     }
 
     if (req.method !== 'GET') return err(res, 405, 'Method not allowed');
+
+    // ── Discovery ────────────────────────────────────────────────────────
+    if (url.pathname === '/openapi.json') {
+      const spec = buildOpenApiSpec({
+        providerIds: providers.map((p) => p.id),
+        metaProviderIds: metaProviders.map((p) => p.id),
+        proxy,
+        proxyBase,
+      });
+      return json(res, 200, spec);
+    }
 
     if (url.pathname === '/health') {
       return json(res, 200, {
@@ -354,11 +385,12 @@ export function createRequestHandler(options: ServerOptions) {
       // ── Proxy ──────────────────────────────────────────────────────────
       if (url.pathname === '/proxy') {
         if (!proxy)
-          return err(res, 404, 'Proxy not enabled — set proxy: true in options');
+          return err(res, 404, 'Proxy not enabled — set proxy: true in startServer options');
 
         const targetUrl = q.get('url');
         if (!targetUrl) return err(res, 400, 'Missing param: url');
 
+        // SSRF guard
         if (proxyAllowedHosts && proxyAllowedHosts.length > 0) {
           let targetHost: string;
           try {
@@ -394,10 +426,14 @@ export function createRequestHandler(options: ServerOptions) {
               upstreamHeaders,
               JSON.parse(Buffer.from(hParam, 'base64').toString('utf8')),
             );
-          } catch {}
+          } catch {
+            /* ignore malformed headers param */
+          }
         }
+        // Forward Range header for video seeking
         if (req.headers.range) upstreamHeaders['Range'] = req.headers.range;
 
+        // Abort the upstream fetch when the client disconnects to avoid leaking connections
         const abortCtrl = new AbortController();
         req.on('close', () => abortCtrl.abort());
 
@@ -427,12 +463,17 @@ export function createRequestHandler(options: ServerOptions) {
         }
 
         const ct = upstream.headers.get('content-type') ?? '';
+
+        // Detect HLS by Content-Type, URL extension, or body peek (#EXTM3U)
         const looksLikeHls =
           ct.toLowerCase().includes('mpegurl') || targetUrl.split('?')[0].endsWith('.m3u8');
 
         if (looksLikeHls) {
           const text = await upstream.text();
-          if (text.trim().startsWith('#EXTM3U') || looksLikeHls) {
+          // Also check by body content in case Content-Type is wrong
+          if (!text.trim().startsWith('#EXTM3U') && !looksLikeHls) {
+            // Not actually an HLS manifest — fall through to stream it
+          } else {
             const rewritten = rewriteHls(text, targetUrl, proxyBase, hParam ?? undefined);
             const buf = Buffer.from(rewritten, 'utf8');
             res.writeHead(upstream.status, {
@@ -445,6 +486,8 @@ export function createRequestHandler(options: ServerOptions) {
           }
         }
 
+        // For non-HLS (segments, MP4, etc.) — stream without buffering
+        // Some CDNs disguise .ts segments as image/* or text/* — override the type
         const ctOverride = q.get('ct');
         let contentType = ct || 'application/octet-stream';
         if (ctOverride) {
@@ -455,6 +498,7 @@ export function createRequestHandler(options: ServerOptions) {
         ) {
           contentType = 'video/mp2t';
         }
+        // mp4upload and similar CDNs return application/octet-stream for .mp4 files
         if (
           contentType === 'application/octet-stream' &&
           targetUrl.split('?')[0].toLowerCase().endsWith('.mp4')
@@ -485,7 +529,10 @@ export function createRequestHandler(options: ServerOptions) {
         return;
       }
 
-      // ── API Endpoints ──────────────────────────────────────────────────
+      // ── API ────────────────────────────────────────────────────────────
+      // Each handler runs its provider call through the optional `cache`.
+      // Keys are namespaced by endpoint + provider so the consumer's cache
+      // can apply different TTLs per kind if it wants to.
       if (url.pathname === '/search') {
         const query = q.get('q');
         const provider = findProvider(q.get('provider'));
@@ -500,6 +547,8 @@ export function createRequestHandler(options: ServerOptions) {
         const provider = findProvider(q.get('provider'));
         if (!mediaId) return err(res, 400, 'Missing param: mediaId');
         if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+        // One call returns all episodes; each unit advertises its available
+        // translations. Callers pick the language at /stream time.
         const units = await cached(`content:${provider.id}:${mediaId}`, () =>
           provider.fetchContentUnits(mediaId),
         );
@@ -525,27 +574,727 @@ export function createRequestHandler(options: ServerOptions) {
         const language = q.get('language') as ContentLanguage | null;
         if (!unitId) return err(res, 400, 'Missing param: unitId');
         if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+        // Only the cheap metadata path. Providers without `fetchUnitTracks`
+        // return 501 — clients should fall back to /stream's subtitle info
+        // rather than pay the resolveStream cost twice.
         if (!provider.fetchUnitTracks) {
-          return err(res, 501, 'Provider does not support direct tracks endpoint');
+          return err(
+            res,
+            501,
+            `Provider "${provider.id}" does not expose track metadata; read subtitles from /stream instead`,
+          );
         }
-        const tracks = await cached(`tracks:${provider.id}:${unitId}:${language ?? ''}`, () =>
+        let tracks = await cached(`tracks:${provider.id}:${unitId}:${language ?? ''}`, () =>
           provider.fetchUnitTracks!(unitId, language ?? undefined),
         );
-        const proxied = proxy ? proxyifyTracks(tracks, proxyBase, proxySignSecret) : tracks;
-        return json(res, 200, proxied);
+        if (proxy) tracks = proxyifyTracks(tracks, proxyBase, proxySignSecret);
+        return json(res, 200, tracks);
       }
 
-      return err(res, 404, 'Endpoint not found');
+      // ── Download: Video — SSE progress ───────────────────────────────
+      if (url.pathname === '/download/video/progress') {
+        const unitId = q.get('unitId');
+        const provider = findProvider(q.get('provider'));
+        const language = q.get('language') as ContentLanguage | null;
+        if (!unitId) return err(res, 400, 'Missing param: unitId');
+        if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+
+        const send = openSse(res);
+        try {
+          send({ type: 'progress', phase: 'resolving', detail: 'Resolving stream…' });
+          const stream = await cached(`stream:${provider.id}:${unitId}:${language ?? ''}`, () =>
+            provider.resolveStream(unitId, language ?? undefined),
+          );
+          if (stream.type !== 'video') {
+            send({ type: 'error', message: `Content is not video (type: ${stream.type})` });
+            res.end();
+            return;
+          }
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anime-sdk-dl-'));
+          const safeUnit = unitId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          const filename = `${provider.id}_${safeUnit}.mp4`;
+          const tmpFile = path.join(tmpDir, filename);
+          try {
+            await downloadVideo(stream.streams, tmpFile, {
+              timeoutMs: 1_200_000,
+              onProgress: ({ phase, detail }) => send({ type: 'progress', phase, detail }),
+            });
+            send({ type: 'complete', token: storePending(tmpFile, tmpDir, filename) });
+          } catch (dlErr) {
+            try {
+              fs.unlinkSync(tmpFile);
+            } catch {
+              /* ignore */
+            }
+            try {
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+            send({
+              type: 'error',
+              message: dlErr instanceof Error ? dlErr.message : String(dlErr),
+            });
+          }
+        } catch (e) {
+          send({ type: 'error', message: e instanceof Error ? e.message : String(e) });
+        }
+        res.end();
+        return;
+      }
+
+      // ── Download: Video — serve completed file ────────────────────────
+      if (url.pathname === '/download/video/file') {
+        servePending(res, q.get('token'), 'video/mp4');
+        return;
+      }
+
+      // ── Download: Manga Chapter — SSE progress ────────────────────────
+      if (url.pathname === '/download/manga/chapter/progress') {
+        const unitId = q.get('unitId');
+        const provider = findProvider(q.get('provider'));
+        if (!unitId) return err(res, 400, 'Missing param: unitId');
+        if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+
+        const send = openSse(res);
+        try {
+          send({ type: 'progress', downloaded: 0, total: 0 });
+          const stream = await cached(`stream:${provider.id}:${unitId}:`, () =>
+            provider.resolveStream(unitId),
+          );
+          if (stream.type !== 'manga') {
+            send({ type: 'error', message: `Content is not manga (type: ${stream.type})` });
+            res.end();
+            return;
+          }
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anime-sdk-dl-'));
+          const safeUnit = unitId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          const filename = `${provider.id}_${safeUnit}.zip`;
+          const tmpFile = path.join(tmpDir, filename);
+          try {
+            await downloadMangaChapter(stream.pages, tmpFile, {
+              onProgress: ({ downloaded, total }) => send({ type: 'progress', downloaded, total }),
+            });
+            send({ type: 'complete', token: storePending(tmpFile, tmpDir, filename) });
+          } catch (dlErr) {
+            try {
+              fs.unlinkSync(tmpFile);
+            } catch {
+              /* ignore */
+            }
+            try {
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+            send({
+              type: 'error',
+              message: dlErr instanceof Error ? dlErr.message : String(dlErr),
+            });
+          }
+        } catch (e) {
+          send({ type: 'error', message: e instanceof Error ? e.message : String(e) });
+        }
+        res.end();
+        return;
+      }
+
+      // ── Download: Manga Chapter — serve completed file ────────────────
+      if (url.pathname === '/download/manga/chapter/file') {
+        servePending(res, q.get('token'), 'application/zip');
+        return;
+      }
+
+      // ── Download: Video ───────────────────────────────────────────────
+      if (url.pathname === '/download/video') {
+        const unitId = q.get('unitId');
+        const provider = findProvider(q.get('provider'));
+        const language = q.get('language') as ContentLanguage | null;
+        if (!unitId) return err(res, 400, 'Missing param: unitId');
+        if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+
+        let stream = await cached(`stream:${provider.id}:${unitId}:${language ?? ''}`, () =>
+          provider.resolveStream(unitId, language ?? undefined),
+        );
+        if (stream.type !== 'video') {
+          return err(res, 400, `Content is not video (type: ${stream.type})`);
+        }
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anime-sdk-dl-'));
+        const tmpFile = path.join(tmpDir, `${provider.id}_${unitId.replace(/\//g, '_')}.mp4`);
+
+        try {
+          await downloadVideo(stream.streams, tmpFile, { timeoutMs: 1_200_000 });
+
+          const stat = fs.statSync(tmpFile);
+          const safeUnit = unitId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          res.writeHead(200, {
+            ...CORS,
+            'Content-Type': 'video/mp4',
+            'Content-Length': stat.size,
+            'Content-Disposition': `attachment; filename="${provider.id}_${safeUnit}.mp4"`,
+          });
+
+          const readStream = fs.createReadStream(tmpFile);
+          readStream.pipe(res);
+          readStream.on('end', () => {
+            try {
+              fs.unlinkSync(tmpFile);
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+          });
+          readStream.on('error', () => {
+            try {
+              fs.unlinkSync(tmpFile);
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+          });
+        } catch (dlErr) {
+          try {
+            fs.unlinkSync(tmpFile);
+            fs.rmdirSync(tmpDir);
+          } catch {
+            /* ignore */
+          }
+          throw dlErr;
+        }
+        return;
+      }
+
+      // ── Download: Manga Page ────────────────────────────────────────────
+      if (url.pathname === '/download/manga/page') {
+        const unitId = q.get('unitId');
+        const provider = findProvider(q.get('provider'));
+        const pageParam = q.get('page');
+        if (!unitId) return err(res, 400, 'Missing param: unitId');
+        if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+
+        const pageIndex = pageParam !== null ? parseInt(pageParam, 10) : 0;
+        if (isNaN(pageIndex) || pageIndex < 0) {
+          return err(res, 400, 'Invalid page index');
+        }
+
+        let stream = await cached(`stream:${provider.id}:${unitId}:`, () =>
+          provider.resolveStream(unitId),
+        );
+        if (stream.type !== 'manga') {
+          return err(res, 400, `Content is not manga (type: ${stream.type})`);
+        }
+        if (pageIndex >= stream.pages.imageUrls.length) {
+          return err(
+            res,
+            400,
+            `Page index ${pageIndex} out of range (0-${stream.pages.imageUrls.length - 1})`,
+          );
+        }
+
+        // Proxy the image to the client
+        const imgUrl = stream.pages.imageUrls[pageIndex];
+        const imgHeaders: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          ...(stream.pages.headers ?? {}),
+        };
+
+        const abortCtrl = new AbortController();
+        req.on('close', () => abortCtrl.abort());
+
+        const upstream = await fetch(imgUrl, {
+          headers: imgHeaders,
+          redirect: 'follow',
+          signal: abortCtrl.signal,
+        });
+        if (!upstream.ok) {
+          return err(res, 502, `Upstream returned ${upstream.status}`);
+        }
+
+        const ct = upstream.headers.get('content-type') ?? 'image/jpeg';
+        const ext = detectImageExtension(ct);
+        const paddedPage = String(pageIndex + 1).padStart(3, '0');
+        const safeUnit = unitId.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+        const outHeaders: Record<string, string> = {
+          ...CORS,
+          'Content-Type': ct,
+          'Content-Disposition': `attachment; filename="${provider.id}_${safeUnit}_page_${paddedPage}${ext}"`,
+        };
+        const cl = upstream.headers.get('content-length');
+        if (cl) outHeaders['Content-Length'] = cl;
+
+        res.writeHead(200, outHeaders);
+        if (upstream.body) {
+          const readable = Readable.fromWeb(
+            upstream.body as Parameters<typeof Readable.fromWeb>[0],
+          );
+          readable.on('error', () => {});
+          res.on('close', () => readable.destroy());
+          readable.pipe(res);
+        } else {
+          res.end();
+        }
+        return;
+      }
+
+      // ── Download: Manga Chapter (ZIP) ──────────────────────────────────
+      if (url.pathname === '/download/manga/chapter') {
+        const unitId = q.get('unitId');
+        const provider = findProvider(q.get('provider'));
+        if (!unitId) return err(res, 400, 'Missing param: unitId');
+        if (!provider) return err(res, 400, 'Missing or unknown param: provider');
+
+        let stream = await cached(`stream:${provider.id}:${unitId}:`, () =>
+          provider.resolveStream(unitId),
+        );
+        if (stream.type !== 'manga') {
+          return err(res, 400, `Content is not manga (type: ${stream.type})`);
+        }
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anime-sdk-dl-'));
+        const tmpFile = path.join(tmpDir, `${provider.id}_${unitId.replace(/\//g, '_')}.zip`);
+
+        try {
+          await downloadMangaChapter(stream.pages, tmpFile, { timeoutMs: 300_000 });
+
+          const stat = fs.statSync(tmpFile);
+          const safeUnit = unitId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          res.writeHead(200, {
+            ...CORS,
+            'Content-Type': 'application/zip',
+            'Content-Length': stat.size,
+            'Content-Disposition': `attachment; filename="${provider.id}_${safeUnit}.zip"`,
+          });
+
+          const readStream = fs.createReadStream(tmpFile);
+          readStream.pipe(res);
+          readStream.on('end', () => {
+            try {
+              fs.unlinkSync(tmpFile);
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+          });
+          readStream.on('error', () => {
+            try {
+              fs.unlinkSync(tmpFile);
+              fs.rmdirSync(tmpDir);
+            } catch {
+              /* ignore */
+            }
+          });
+        } catch (dlErr) {
+          try {
+            fs.unlinkSync(tmpFile);
+            fs.rmdirSync(tmpDir);
+          } catch {
+            /* ignore */
+          }
+          throw dlErr;
+        }
+        return;
+      }
+
+      // ── Metadata layer ───────────────────────────────────────────────
+      // Routes:
+      //   /meta/search   ?provider=anilist&q=<query>
+      //   /meta/info     ?provider=anilist&id=<metaUrn>
+      //   /meta/content  ?provider=anilist&id=<metaUrn>&contentProvider=<id>
+      //   /meta/stream   ?provider=anilist&id=<metaUrn>&episode=<n>&contentProvider=<id>[&language=]
+      //   /meta/tracks   ?provider=anilist&id=<metaUrn>&episode=<n>&contentProvider=<id>[&language=]
+      //   /meta/browse   ?provider=anilist&kind=trending|popular|seasonal|top[&catalogType=&page=&perPage=&season=&year=&format=]
+      if (url.pathname.startsWith('/meta/')) {
+        const meta = findMetaProvider(q.get('provider'));
+        if (!meta) return err(res, 400, 'Missing or unknown param: provider');
+
+        if (url.pathname === '/meta/search') {
+          const query = q.get('q');
+          if (!query) return err(res, 400, 'Missing param: q');
+          const items = await cached(`meta:search:${meta.id}:${query}`, () => meta.search(query));
+          return json(res, 200, items);
+        }
+
+        if (url.pathname === '/meta/info') {
+          const id = q.get('id');
+          if (!id) return err(res, 400, 'Missing param: id');
+          try {
+            strictUnwrapUrn(meta.id, id);
+          } catch (e) {
+            return err(res, 400, e instanceof Error ? e.message : String(e));
+          }
+          const info = await cached(`meta:info:${meta.id}:${id}`, () => meta.fetchMediaInfo(id));
+          return json(res, 200, info);
+        }
+
+        const contentProvider = findProvider(q.get('contentProvider'));
+
+        if (url.pathname === '/meta/content') {
+          const id = q.get('id');
+          if (!id) return err(res, 400, 'Missing param: id');
+          if (!contentProvider) return err(res, 400, 'Missing or unknown param: contentProvider');
+          const units = await cached(`meta:content:${meta.id}:${id}:${contentProvider.id}`, () =>
+            meta.fetchContentUnits(id, contentProvider),
+          );
+          return json(res, 200, units);
+        }
+
+        if (url.pathname === '/meta/stream') {
+          const id = q.get('id');
+          const episode = q.get('episode');
+          const language = q.get('language') as ContentLanguage | null;
+          if (!id) return err(res, 400, 'Missing param: id');
+          if (!episode) return err(res, 400, 'Missing param: episode');
+          if (!contentProvider) return err(res, 400, 'Missing or unknown param: contentProvider');
+          const epNum = parseFloat(episode);
+          if (!Number.isFinite(epNum)) return err(res, 400, 'Param `episode` must be numeric');
+          let stream = await cached(
+            `meta:stream:${meta.id}:${id}:${contentProvider.id}:${epNum}:${language ?? ''}`,
+            () => meta.resolveStream(id, epNum, contentProvider, language ?? undefined),
+          );
+          if (proxy) stream = proxyifyStream(stream, proxyBase, proxySignSecret);
+          return json(res, 200, stream);
+        }
+
+        if (url.pathname === '/meta/tracks') {
+          const id = q.get('id');
+          const episode = q.get('episode');
+          const language = q.get('language') as ContentLanguage | null;
+          if (!id) return err(res, 400, 'Missing param: id');
+          if (!episode) return err(res, 400, 'Missing param: episode');
+          if (!contentProvider) return err(res, 400, 'Missing or unknown param: contentProvider');
+          if (!contentProvider.supportsUnitTracks) {
+            return err(res, 501, `Provider "${contentProvider.id}" does not expose track metadata`);
+          }
+          const epNum = parseFloat(episode);
+          if (!Number.isFinite(epNum)) return err(res, 400, 'Param `episode` must be numeric');
+          let tracks = await cached(
+            `meta:tracks:${meta.id}:${id}:${contentProvider.id}:${epNum}:${language ?? ''}`,
+            () => meta.fetchUnitTracks(id, epNum, contentProvider, language ?? undefined),
+          );
+          if (proxy) tracks = proxyifyTracks(tracks, proxyBase, proxySignSecret);
+          return json(res, 200, tracks);
+        }
+
+        if (url.pathname === '/meta/browse') {
+          const kind = q.get('kind') as BrowseKind | null;
+          if (!kind || !['trending', 'popular', 'seasonal', 'top'].includes(kind)) {
+            return err(res, 400, 'Param `kind` must be one of: trending, popular, seasonal, top');
+          }
+          if (!meta.supportsBrowseKind(kind)) {
+            return err(res, 501, `Provider "${meta.id}" does not support browse('${kind}')`);
+          }
+          const catalogType = (q.get('catalogType') as MediaCatalogType | null) ?? 'ANIME';
+          const page = q.get('page') ? Math.max(1, parseInt(q.get('page')!, 10) || 1) : 1;
+          const perPage = q.get('perPage') ? parseInt(q.get('perPage')!, 10) : undefined;
+          const season = q.get('season') as MediaSeason | null;
+          const year = q.get('year') ? parseInt(q.get('year')!, 10) : undefined;
+          const format = q.get('format') as MediaFormat | null;
+          const cacheKey = `meta:browse:${meta.id}:${kind}:${catalogType}:${page}:${perPage ?? ''}:${season ?? ''}:${year ?? ''}:${format ?? ''}`;
+          const items = await cached(cacheKey, () =>
+            meta.browse(kind, {
+              catalogType,
+              page,
+              perPage,
+              season: season ?? undefined,
+              year,
+              format: format ?? undefined,
+            }),
+          );
+          return json(res, 200, items);
+        }
+
+        return err(res, 404, 'Not found');
+      }
+
+      return err(res, 404, 'Not found');
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      return err(res, 500, message);
+      console.log(e);
+      return err(res, 500, e instanceof Error ? e.message : String(e));
     }
-  };
+  });
+
+  server.listen(port, () => console.log(`anime-sdk server listening on http://localhost:${port}`));
+  return server;
 }
 
-export function startServer(options: ServerOptions): http.Server {
-  const handler = createRequestHandler(options);
-  const server = http.createServer(handler);
-  server.listen(options.port ?? 3000);
-  return server;
+/**
+ * Build a minimal OpenAPI 3.1 spec describing every route the server
+ * exposes. Returned as a JSON object; the server serves it under
+ * `/openapi.json`. Tools like Swagger UI / Redoc can consume it directly.
+ */
+function buildOpenApiSpec(args: {
+  providerIds: string[];
+  metaProviderIds: string[];
+  proxy: boolean;
+  proxyBase: string;
+}): Record<string, unknown> {
+  const providerEnum = args.providerIds.length > 0 ? args.providerIds : ['<none>'];
+  const metaEnum = args.metaProviderIds.length > 0 ? args.metaProviderIds : ['<none>'];
+  const paths: Record<string, unknown> = {
+    '/search': {
+      get: {
+        summary: 'Search a content provider for a title',
+        parameters: [
+          { name: 'q', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+        ],
+        responses: { '200': { description: 'IMediaSearchResult[]' } },
+      },
+    },
+    '/content': {
+      get: {
+        summary: 'List episodes/chapters for a media URN',
+        parameters: [
+          { name: 'mediaId', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+        ],
+        responses: { '200': { description: 'IContentUnit[]' } },
+      },
+    },
+    '/stream': {
+      get: {
+        summary: 'Resolve a playable stream for a unit URN',
+        parameters: [
+          { name: 'unitId', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+          {
+            name: 'language',
+            in: 'query',
+            schema: { type: 'string', enum: ['sub', 'dub', 'raw'] },
+          },
+        ],
+        responses: { '200': { description: 'ResolvedMediaStream' } },
+      },
+    },
+    '/tracks': {
+      get: {
+        summary: 'Cheap-path: subtitles/qualities without resolving a stream',
+        parameters: [
+          { name: 'unitId', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+          {
+            name: 'language',
+            in: 'query',
+            schema: { type: 'string', enum: ['sub', 'dub', 'raw'] },
+          },
+        ],
+        responses: {
+          '200': { description: 'IUnitTracks' },
+          '501': { description: 'Provider does not expose tracks' },
+        },
+      },
+    },
+    '/health': {
+      get: { summary: 'Health + capability check', responses: { '200': { description: 'OK' } } },
+    },
+  };
+  if (args.metaProviderIds.length > 0) {
+    paths['/meta/search'] = {
+      get: {
+        summary: 'Search a metadata catalogue (AniList/MAL/Kitsu)',
+        parameters: [
+          { name: 'q', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+        ],
+        responses: { '200': { description: 'IMetaSearchResult[]' } },
+      },
+    };
+    paths['/meta/info'] = {
+      get: {
+        summary: 'Full metadata for a meta URN (e.g. `anilist:21`)',
+        parameters: [
+          { name: 'id', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+        ],
+        responses: { '200': { description: 'IMediaMetadata' } },
+      },
+    };
+    paths['/meta/content'] = {
+      get: {
+        summary: 'Episode list for a meta URN, resolved via a content provider',
+        parameters: [
+          { name: 'id', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+          {
+            name: 'contentProvider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+        ],
+        responses: { '200': { description: 'IContentUnit[]' } },
+      },
+    };
+    paths['/meta/stream'] = {
+      get: {
+        summary: 'Resolve a stream by episode number on a content provider',
+        parameters: [
+          { name: 'id', in: 'query', required: true, schema: { type: 'string' } },
+          { name: 'episode', in: 'query', required: true, schema: { type: 'number' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+          {
+            name: 'contentProvider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+          {
+            name: 'language',
+            in: 'query',
+            schema: { type: 'string', enum: ['sub', 'dub', 'raw'] },
+          },
+        ],
+        responses: { '200': { description: 'ResolvedMediaStream' } },
+      },
+    };
+    paths['/meta/tracks'] = {
+      get: {
+        summary: 'Cheap-path: tracks for an episode, by meta URN + content provider',
+        parameters: [
+          { name: 'id', in: 'query', required: true, schema: { type: 'string' } },
+          { name: 'episode', in: 'query', required: true, schema: { type: 'number' } },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+          {
+            name: 'contentProvider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: providerEnum },
+          },
+          {
+            name: 'language',
+            in: 'query',
+            schema: { type: 'string', enum: ['sub', 'dub', 'raw'] },
+          },
+        ],
+        responses: {
+          '200': { description: 'IUnitTracks' },
+          '501': { description: 'Provider does not expose tracks' },
+        },
+      },
+    };
+    paths['/meta/browse'] = {
+      get: {
+        summary: 'Browse the catalogue (trending/popular/seasonal/top)',
+        parameters: [
+          {
+            name: 'kind',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: ['trending', 'popular', 'seasonal', 'top'] },
+          },
+          {
+            name: 'provider',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', enum: metaEnum },
+          },
+          {
+            name: 'catalogType',
+            in: 'query',
+            schema: { type: 'string', enum: ['ANIME', 'MANGA'] },
+          },
+          { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1 } },
+          { name: 'perPage', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50 } },
+          {
+            name: 'season',
+            in: 'query',
+            schema: { type: 'string', enum: ['WINTER', 'SPRING', 'SUMMER', 'FALL'] },
+          },
+          { name: 'year', in: 'query', schema: { type: 'integer' } },
+          { name: 'format', in: 'query', schema: { type: 'string' } },
+        ],
+        responses: {
+          '200': { description: 'IMetaSearchResult[]' },
+          '501': { description: 'Browse kind not supported' },
+        },
+      },
+    };
+  }
+  if (args.proxy) {
+    paths['/proxy'] = {
+      get: {
+        summary: 'CORS-friendly upstream proxy for stream/subtitle URLs',
+        parameters: [
+          { name: 'url', in: 'query', required: true, schema: { type: 'string' } },
+          {
+            name: 'h',
+            in: 'query',
+            schema: { type: 'string', description: 'base64-JSON headers' },
+          },
+          {
+            name: 'ct',
+            in: 'query',
+            schema: { type: 'string', description: 'Content-Type override' },
+          },
+          {
+            name: 'sig',
+            in: 'query',
+            schema: {
+              type: 'string',
+              description: 'HMAC signature (required when proxySignSecret is configured)',
+            },
+          },
+        ],
+        responses: {
+          '200': { description: 'Streamed upstream body' },
+          '401': { description: 'Bad/missing signature' },
+          '403': { description: 'Host not in allowlist' },
+        },
+      },
+    };
+  }
+  return {
+    openapi: '3.1.0',
+    info: { title: 'anime-sdk', version: '1.0.1', description: 'Universal media SDK server' },
+    servers: [{ url: args.proxyBase.replace(/\/proxy$/, '') }],
+    paths,
+  };
 }
