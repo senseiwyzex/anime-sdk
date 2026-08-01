@@ -6,15 +6,11 @@ import {
   AllmangaProvider,
   MangadexProvider,
   GoyabuProvider,
-} from './dist/index.js';
+} from './src/index.js'; // <-- BURAYI 'src' YAPTIK!
 
-// HTTP istemcisi (30 saniye zaman aşımı)
 const http = new HttpClient({ timeoutMs: 30000 });
-
-// Bellek içi cache depolama
 const cacheStore = new Map<string, unknown>();
 
-// Sunucuyu başlat
 startServer({
   providers: [
     new GogoanimeProvider(http),
