@@ -26,51 +26,13 @@ import {
 
 export interface ServerOptions {
   providers: BaseProvider[];
-  /**
-   * Metadata providers exposed under `/meta/*`. AniList, MAL (Jikan), and
-   * Kitsu providers all implement {@link BaseMetadataProvider} — pass any
-   * combination, and `/meta/*` callers select with `?provider=<id>`.
-   */
   metaProviders?: BaseMetadataProvider[];
   port?: number;
   auth?: { token: string };
-  /**
-   * Enable the `/proxy` endpoint and automatically rewrite stream `sourceUrl` values
-   * to go through it — so browsers can play streams that require custom headers.
-   */
   proxy?: boolean;
-  /**
-   * Explicit `proxyBase` URL. When omitted (default), the server derives
-   * the base from each incoming request's `Host` header — so the SDK
-   * works behind reverse proxies / on cloud hosts without configuration.
-   * Set this when the public URL differs from what `Host` reports
-   * (e.g. `https://api.example.com` proxied to an internal `:3000`).
-   */
   proxyBase?: string;
-  /**
-   * When set, `/proxy` requires every `url` query param to be accompanied
-   * by an HMAC-SHA256 signature in `sig` (computed over `url` and `h`,
-   * keyed by this secret, hex-encoded). The proxy rewriter in this server
-   * automatically signs URLs it emits, so most callers don't need to do
-   * anything beyond setting this option. Unsigned/invalid-signature
-   * requests are rejected with 401.
-   */
   proxySignSecret?: string;
-  /**
-   * Optional allowlist of upstream hostnames the `/proxy` endpoint is
-   * permitted to fetch. Each entry is matched as a *suffix* of the target
-   * URL's hostname, so `"wixstatic.com"` covers `static.wixstatic.com`
-   * and friends. When set, targets outside the list are rejected with 403
-   * — defends against SSRF (the proxy otherwise turns the server into an
-   * open HTTP relay). When omitted, all hosts are allowed.
-   */
   proxyAllowedHosts?: string[];
-  /**
-   * Optional read/write cache for provider responses. When set, `/search`,
-   * `/content`, `/stream`, `/tracks`, and `/meta/*` results are looked up
-   * by a stable key before invoking the provider. See {@link SdkCache} for
-   * the contract and the key namespacing used.
-   */
   cache?: SdkCache;
 }
 
@@ -127,10 +89,6 @@ function buildProxyUrl(
   return `${proxyBase}?${parts.join('&')}`;
 }
 
-/**
- * Rewrite every URI in an HLS manifest so each segment/key/sub-playlist
- * is fetched through the proxy endpoint, preserving the original headers param.
- */
 function rewriteHls(manifest: string, baseUrl: string, proxyBase: string, hParam?: string): string {
   const h = hParam ? `&h=${encodeURIComponent(hParam)}` : '';
   const wrap = (uri: string) => {
@@ -153,10 +111,6 @@ function rewriteHls(manifest: string, baseUrl: string, proxyBase: string, hParam
     .join('\n');
 }
 
-/**
- * Rewrite video stream `sourceUrl` fields (and subtitle URLs) to route through
- * the proxy, with any required headers encoded in the `h` query param.
- */
 function proxyifyStream(
   stream: ResolvedMediaStream,
   proxyBase: string,
@@ -199,7 +153,6 @@ function proxyifyStream(
   };
 }
 
-/** Wrap the subtitle URLs returned by `fetchUnitTracks` through `/proxy`. */
 function proxyifyTracks(
   tracks: IUnitTracks,
   proxyBase: string,
@@ -227,7 +180,6 @@ export function startServer(options: ServerOptions): http.Server {
     proxyAllowedHosts,
   } = options;
 
-  // Token → completed download, cleaned up after 10 minutes or on serve
   const pendingDownloads = new Map<
     string,
     {
@@ -246,14 +198,10 @@ export function startServer(options: ServerOptions): http.Server {
         if (info) {
           try {
             fs.unlinkSync(info.filePath);
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           try {
             fs.rmdirSync(info.tmpDir);
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           pendingDownloads.delete(token);
         }
       },
@@ -294,14 +242,10 @@ export function startServer(options: ServerOptions): http.Server {
     const cleanup = () => {
       try {
         fs.unlinkSync(info.filePath);
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       try {
         fs.rmdirSync(info.tmpDir);
-      } catch {
-        /* ignore */
-      }
+      } catch {}
     };
     rs.on('end', cleanup);
     rs.on('error', cleanup);
@@ -333,9 +277,7 @@ export function startServer(options: ServerOptions): http.Server {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://localhost`);
     const q = url.searchParams;
-    // Derive the public base from the configured override or the Host header
-    // so URLs the SDK rewrites are reachable from the same host the caller
-    // is using.
+
     const hostHeader = req.headers.host ?? `localhost:${port}`;
     const scheme =
       (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ?? 'http';
@@ -356,6 +298,16 @@ export function startServer(options: ServerOptions): http.Server {
     if (req.method !== 'GET') return err(res, 405, 'Method not allowed');
 
     // ── Discovery ────────────────────────────────────────────────────────
+    if (url.pathname === '/') {
+      return json(res, 200, {
+        status: 'online',
+        message: 'Anime SDK API Çalışıyor! 🚀',
+        providers: providers.map((p) => p.id),
+        metaProviders: metaProviders.map((p) => p.id),
+        proxy,
+      });
+    }
+
     if (url.pathname === '/openapi.json') {
       const spec = buildOpenApiSpec({
         providerIds: providers.map((p) => p.id),
@@ -375,11 +327,12 @@ export function startServer(options: ServerOptions): http.Server {
       });
     }
 
+    // Provider parametresi verilmezse ilk provider'ı otomatik seçer (Fallback)
     const findProvider = (id: string | null): BaseProvider | null =>
-      id ? (providers.find((p) => p.id === id) ?? null) : null;
+      id ? (providers.find((p) => p.id === id) ?? null) : (providers[0] ?? null);
 
     const findMetaProvider = (id: string | null): BaseMetadataProvider | null =>
-      id ? (metaProviders.find((p) => p.id === id) ?? null) : null;
+      id ? (metaProviders.find((p) => p.id === id) ?? null) : (metaProviders[0] ?? null);
 
     try {
       // ── Proxy ──────────────────────────────────────────────────────────
@@ -390,7 +343,6 @@ export function startServer(options: ServerOptions): http.Server {
         const targetUrl = q.get('url');
         if (!targetUrl) return err(res, 400, 'Missing param: url');
 
-        // SSRF guard
         if (proxyAllowedHosts && proxyAllowedHosts.length > 0) {
           let targetHost: string;
           try {
@@ -426,14 +378,10 @@ export function startServer(options: ServerOptions): http.Server {
               upstreamHeaders,
               JSON.parse(Buffer.from(hParam, 'base64').toString('utf8')),
             );
-          } catch {
-            /* ignore malformed headers param */
-          }
+          } catch {}
         }
-        // Forward Range header for video seeking
         if (req.headers.range) upstreamHeaders['Range'] = req.headers.range;
 
-        // Abort the upstream fetch when the client disconnects to avoid leaking connections
         const abortCtrl = new AbortController();
         req.on('close', () => abortCtrl.abort());
 
@@ -463,16 +411,12 @@ export function startServer(options: ServerOptions): http.Server {
         }
 
         const ct = upstream.headers.get('content-type') ?? '';
-
-        // Detect HLS by Content-Type, URL extension, or body peek (#EXTM3U)
         const looksLikeHls =
           ct.toLowerCase().includes('mpegurl') || targetUrl.split('?')[0].endsWith('.m3u8');
 
         if (looksLikeHls) {
           const text = await upstream.text();
-          // Also check by body content in case Content-Type is wrong
           if (!text.trim().startsWith('#EXTM3U') && !looksLikeHls) {
-            // Not actually an HLS manifest — fall through to stream it
           } else {
             const rewritten = rewriteHls(text, targetUrl, proxyBase, hParam ?? undefined);
             const buf = Buffer.from(rewritten, 'utf8');
@@ -486,8 +430,6 @@ export function startServer(options: ServerOptions): http.Server {
           }
         }
 
-        // For non-HLS (segments, MP4, etc.) — stream without buffering
-        // Some CDNs disguise .ts segments as image/* or text/* — override the type
         const ctOverride = q.get('ct');
         let contentType = ct || 'application/octet-stream';
         if (ctOverride) {
@@ -498,7 +440,6 @@ export function startServer(options: ServerOptions): http.Server {
         ) {
           contentType = 'video/mp2t';
         }
-        // mp4upload and similar CDNs return application/octet-stream for .mp4 files
         if (
           contentType === 'application/octet-stream' &&
           targetUrl.split('?')[0].toLowerCase().endsWith('.mp4')
@@ -530,9 +471,6 @@ export function startServer(options: ServerOptions): http.Server {
       }
 
       // ── API ────────────────────────────────────────────────────────────
-      // Each handler runs its provider call through the optional `cache`.
-      // Keys are namespaced by endpoint + provider so the consumer's cache
-      // can apply different TTLs per kind if it wants to.
       if (url.pathname === '/search') {
         const query = q.get('q');
         const provider = findProvider(q.get('provider'));
@@ -547,8 +485,6 @@ export function startServer(options: ServerOptions): http.Server {
         const provider = findProvider(q.get('provider'));
         if (!mediaId) return err(res, 400, 'Missing param: mediaId');
         if (!provider) return err(res, 400, 'Missing or unknown param: provider');
-        // One call returns all episodes; each unit advertises its available
-        // translations. Callers pick the language at /stream time.
         const units = await cached(`content:${provider.id}:${mediaId}`, () =>
           provider.fetchContentUnits(mediaId),
         );
@@ -574,9 +510,6 @@ export function startServer(options: ServerOptions): http.Server {
         const language = q.get('language') as ContentLanguage | null;
         if (!unitId) return err(res, 400, 'Missing param: unitId');
         if (!provider) return err(res, 400, 'Missing or unknown param: provider');
-        // Only the cheap metadata path. Providers without `fetchUnitTracks`
-        // return 501 — clients should fall back to /stream's subtitle info
-        // rather than pay the resolveStream cost twice.
         if (!provider.fetchUnitTracks) {
           return err(
             res,
@@ -623,14 +556,10 @@ export function startServer(options: ServerOptions): http.Server {
           } catch (dlErr) {
             try {
               fs.unlinkSync(tmpFile);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
             try {
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
             send({
               type: 'error',
               message: dlErr instanceof Error ? dlErr.message : String(dlErr),
@@ -643,13 +572,11 @@ export function startServer(options: ServerOptions): http.Server {
         return;
       }
 
-      // ── Download: Video — serve completed file ────────────────────────
       if (url.pathname === '/download/video/file') {
         servePending(res, q.get('token'), 'video/mp4');
         return;
       }
 
-      // ── Download: Manga Chapter — SSE progress ────────────────────────
       if (url.pathname === '/download/manga/chapter/progress') {
         const unitId = q.get('unitId');
         const provider = findProvider(q.get('provider'));
@@ -679,14 +606,10 @@ export function startServer(options: ServerOptions): http.Server {
           } catch (dlErr) {
             try {
               fs.unlinkSync(tmpFile);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
             try {
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
             send({
               type: 'error',
               message: dlErr instanceof Error ? dlErr.message : String(dlErr),
@@ -699,13 +622,11 @@ export function startServer(options: ServerOptions): http.Server {
         return;
       }
 
-      // ── Download: Manga Chapter — serve completed file ────────────────
       if (url.pathname === '/download/manga/chapter/file') {
         servePending(res, q.get('token'), 'application/zip');
         return;
       }
 
-      // ── Download: Video ───────────────────────────────────────────────
       if (url.pathname === '/download/video') {
         const unitId = q.get('unitId');
         const provider = findProvider(q.get('provider'));
@@ -741,31 +662,24 @@ export function startServer(options: ServerOptions): http.Server {
             try {
               fs.unlinkSync(tmpFile);
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
           });
           readStream.on('error', () => {
             try {
               fs.unlinkSync(tmpFile);
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
           });
         } catch (dlErr) {
           try {
             fs.unlinkSync(tmpFile);
             fs.rmdirSync(tmpDir);
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           throw dlErr;
         }
         return;
       }
 
-      // ── Download: Manga Page ────────────────────────────────────────────
       if (url.pathname === '/download/manga/page') {
         const unitId = q.get('unitId');
         const provider = findProvider(q.get('provider'));
@@ -792,7 +706,6 @@ export function startServer(options: ServerOptions): http.Server {
           );
         }
 
-        // Proxy the image to the client
         const imgUrl = stream.pages.imageUrls[pageIndex];
         const imgHeaders: Record<string, string> = {
           'User-Agent':
@@ -839,7 +752,6 @@ export function startServer(options: ServerOptions): http.Server {
         return;
       }
 
-      // ── Download: Manga Chapter (ZIP) ──────────────────────────────────
       if (url.pathname === '/download/manga/chapter') {
         const unitId = q.get('unitId');
         const provider = findProvider(q.get('provider'));
@@ -874,38 +786,25 @@ export function startServer(options: ServerOptions): http.Server {
             try {
               fs.unlinkSync(tmpFile);
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
           });
           readStream.on('error', () => {
             try {
               fs.unlinkSync(tmpFile);
               fs.rmdirSync(tmpDir);
-            } catch {
-              /* ignore */
-            }
+            } catch {}
           });
         } catch (dlErr) {
           try {
             fs.unlinkSync(tmpFile);
             fs.rmdirSync(tmpDir);
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           throw dlErr;
         }
         return;
       }
 
       // ── Metadata layer ───────────────────────────────────────────────
-      // Routes:
-      //   /meta/search   ?provider=anilist&q=<query>
-      //   /meta/info     ?provider=anilist&id=<metaUrn>
-      //   /meta/content  ?provider=anilist&id=<metaUrn>&contentProvider=<id>
-      //   /meta/stream   ?provider=anilist&id=<metaUrn>&episode=<n>&contentProvider=<id>[&language=]
-      //   /meta/tracks   ?provider=anilist&id=<metaUrn>&episode=<n>&contentProvider=<id>[&language=]
-      //   /meta/browse   ?provider=anilist&kind=trending|popular|seasonal|top[&catalogType=&page=&perPage=&season=&year=&format=]
       if (url.pathname.startsWith('/meta/')) {
         const meta = findMetaProvider(q.get('provider'));
         if (!meta) return err(res, 400, 'Missing or unknown param: provider');
@@ -1020,11 +919,6 @@ export function startServer(options: ServerOptions): http.Server {
   return server;
 }
 
-/**
- * Build a minimal OpenAPI 3.1 spec describing every route the server
- * exposes. Returned as a JSON object; the server serves it under
- * `/openapi.json`. Tools like Swagger UI / Redoc can consume it directly.
- */
 function buildOpenApiSpec(args: {
   providerIds: string[];
   metaProviderIds: string[];
