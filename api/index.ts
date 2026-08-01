@@ -1,5 +1,18 @@
-// src/server/index.ts içindeki Express/Server uygulamanı içe aktarıyorsun
-import app from '../src/server/index.js'; 
+import { startServer } from '../src/server/index.js';
+import * as Providers from '../src/index.js';
 
-// Vercel Serverless Function olarak dışa aktarıyoruz
-export default app;
+// Tüm provider'ları otomatik olarak bulur ve başlatır
+const activeProviders = Object.values(Providers)
+  .filter((Item: any) => typeof Item === 'function' && Item.prototype?.id)
+  .map((ProviderClass: any) => new ProviderClass());
+
+// Orijinal sunucuyu başlatır
+const server = startServer({
+  providers: activeProviders,
+  proxy: true,
+});
+
+// Vercel isteklerini doğrudan sunucuya iletir
+export default (req: any, res: any) => {
+  server.emit('request', req, res);
+};
